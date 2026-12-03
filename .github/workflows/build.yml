@@ -1,0 +1,654 @@
+# voice-changerr
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p app/src/main/java/com/example/voicemixer
+          cat > settings.gradle.kts <<'EOF1'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "VoiceMixer"
+          include(":app")
+          EOF1
+          cat > build.gradle.kts <<'EOF1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF1
+          cat > gradle.properties <<'EOF1'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF1
+          cat > app/build.gradle.kts <<'EOF1'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.voicemixer"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.voicemixer"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF1
+          cat > app/src/main/AndroidManifest.xml <<'EOF1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="Voice Mixer"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".AudioService" android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          EOF1
+          cat > app/src/main/java/com/example/voicemixer/MainActivity.kt <<'EOF1'
+          package com.example.voicemixer
+
+          import android.Manifest
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.*
+          import android.media.*
+          import android.os.*
+          import android.view.*
+          import android.widget.*
+          import kotlin.concurrent.thread
+          import kotlin.math.*
+
+          class Biquad {
+              var b0 = 1f; var b1 = 0f; var b2 = 0f; var a1 = 0f; var a2 = 0f
+              var z1 = 0f; var z2 = 0f
+              // kind 0 = low shelf, 1 = peak, 2 = high shelf, 3 = high-pass
+              fun set(kind: Int, f: Float, db: Float, sr: Float) {
+                  val a = 10f.pow(db / 40f)
+                  val w = 2f * PI.toFloat() * f / sr
+                  val c = cos(w); val s = sin(w)
+                  val al = when (kind) { 1 -> s / 2f; 3 -> s / 1.4142f; else -> s / 2f * sqrt(2f) }
+                  val sa = 2f * sqrt(a) * al
+                  val n0: Float; val n1: Float; val n2: Float
+                  val d0: Float; val d1: Float; val d2: Float
+                  when (kind) {
+                      0 -> {
+                          n0 = a * ((a + 1) - (a - 1) * c + sa); n1 = 2 * a * ((a - 1) - (a + 1) * c); n2 = a * ((a + 1) - (a - 1) * c - sa)
+                          d0 = (a + 1) + (a - 1) * c + sa; d1 = -2 * ((a - 1) + (a + 1) * c); d2 = (a + 1) + (a - 1) * c - sa
+                      }
+                      2 -> {
+                          n0 = a * ((a + 1) + (a - 1) * c + sa); n1 = -2 * a * ((a - 1) + (a + 1) * c); n2 = a * ((a + 1) + (a - 1) * c - sa)
+                          d0 = (a + 1) - (a - 1) * c + sa; d1 = 2 * ((a - 1) - (a + 1) * c); d2 = (a + 1) - (a - 1) * c - sa
+                      }
+                      3 -> {
+                          n0 = (1 + c) / 2; n1 = -(1 + c); n2 = (1 + c) / 2
+                          d0 = 1 + al; d1 = -2 * c; d2 = 1 - al
+                      }
+                      else -> {
+                          n0 = 1 + al * a; n1 = -2 * c; n2 = 1 - al * a
+                          d0 = 1 + al / a; d1 = -2 * c; d2 = 1 - al / a
+                      }
+                  }
+                  b0 = n0 / d0; b1 = n1 / d0; b2 = n2 / d0; a1 = d1 / d0; a2 = d2 / d0
+              }
+              fun p(x: Float): Float {
+                  val y = b0 * x + z1
+                  z1 = b1 * x - a1 * y + z2
+                  z2 = b2 * x - a2 * y
+                  return y
+              }
+          }
+
+          class Pitch {
+              private val n = 2048
+              private val buf = FloatArray(n)
+              private var w = 0
+              private var d = 0f
+              private fun tap(dl: Float): Float {
+                  var p = w - 1 - dl
+                  while (p < 0f) p += n
+                  val i = p.toInt()
+                  val f = p - i
+                  val a = buf[i % n]
+                  val b = buf[(i + 1) % n]
+                  return a + (b - a) * f
+              }
+              private fun win(x: Float): Float {
+                  val s = sin(PI.toFloat() * x / n)
+                  return s * s
+              }
+              fun p(x: Float, r: Float): Float {
+                  buf[w] = x
+                  w = (w + 1) % n
+                  d += 1f - r
+                  if (d >= n) d -= n
+                  if (d < 0f) d += n
+                  var d2 = d + n / 2
+                  if (d2 >= n) d2 -= n
+                  return tap(d) * win(d) + tap(d2) * win(d2)
+              }
+          }
+
+          class Comb(n: Int) {
+              private val b = FloatArray(n)
+              private var i = 0
+              private var s = 0f
+              fun p(x: Float): Float {
+                  val y = b[i]
+                  s = y * 0.8f + s * 0.2f
+                  b[i] = x + s * 0.82f
+                  i = (i + 1) % b.size
+                  return y
+              }
+          }
+
+          class Ap(n: Int) {
+              private val b = FloatArray(n)
+              private var i = 0
+              fun p(x: Float): Float {
+                  val y = b[i]
+                  b[i] = x + y * 0.5f
+                  i = (i + 1) % b.size
+                  return y - x
+              }
+          }
+
+          object Engine {
+              @Volatile var running = false
+              @Volatile var reinit = false
+              @Volatile var monitor = true
+              @Volatile var mute = false
+              @Volatile var hpfOn = true
+              @Volatile var gain = 1f
+              @Volatile var gateDb = -60f
+              @Volatile var denoise = 0f
+              @Volatile var comp = 0f
+              @Volatile var bass = 0f
+              @Volatile var mid = 0f
+              @Volatile var treble = 0f
+              @Volatile var semis = 0f
+              @Volatile var robot = 0f
+              @Volatile var reverb = 0f
+              @Volatile var echo = 0f
+              @Volatile var master = 1f
+              @Volatile var inLevel = 0f
+              @Volatile var outLevel = 0f
+              @Volatile var source = 1
+              @Volatile var inDev: AudioDeviceInfo? = null
+              @Volatile var outDev: AudioDeviceInfo? = null
+              private const val SR = 48000
+              private val hp = Biquad().also { it.set(3, 80f, 0f, 48000f) }
+              private val lo = Biquad()
+              private val mi = Biquad()
+              private val hi = Biquad()
+              private val pitch = Pitch()
+              private val combs = intArrayOf(1116, 1188, 1277, 1356).map { Comb(it) }
+              private val aps = intArrayOf(556, 441).map { Ap(it) }
+              private val eb = FloatArray(SR * 3 / 10)
+              private var ei = 0
+              private var env = 0f
+              private var nf = 0.01f
+              private var gg = 1f
+              private var gd = 1f
+              private var cenv = 0f
+              private var ph = 0f
+              private var lb = 99f
+              private var lm = 99f
+              private var lt = 99f
+
+              fun start() {
+                  if (running) return
+                  running = true
+                  thread { run() }
+              }
+
+              fun stop() { running = false }
+
+              private fun updateEq() {
+                  val b = bass; val m = mid; val t = treble
+                  if (b != lb) { lo.set(0, 150f, b, SR.toFloat()); lb = b }
+                  if (m != lm) { mi.set(1, 1500f, m, SR.toFloat()); lm = m }
+                  if (t != lt) { hi.set(2, 5000f, t, SR.toFloat()); lt = t }
+              }
+
+              private fun process(s: Float): Float {
+                  var x = s * gain
+                  if (hpfOn) x = hp.p(x)
+                  env = max(abs(x), env * 0.9995f)
+                  val tg = if (env > 10f.pow(gateDb / 20f)) 1f else 0f
+                  gg += (tg - gg) * (if (tg > gg) 0.02f else 0.002f)
+                  x *= gg
+                  if (denoise > 0f) {
+                      nf = if (env < nf) max(env, 0.0005f) else nf * 1.00003f
+                      val tg2 = if (env > nf * (1f + 6f * denoise)) 1f else 1f - 0.85f * denoise
+                      gd += (tg2 - gd) * 0.01f
+                      x *= gd
+                  }
+                  if (abs(semis) > 0.05f) x = pitch.p(x, 2f.pow(semis / 12f))
+                  x = hi.p(mi.p(lo.p(x)))
+                  if (comp > 0f) {
+                      val a = abs(x)
+                      cenv += (a - cenv) * (if (a > cenv) 0.01f else 0.0005f)
+                      val th = 0.2f
+                      if (cenv > th) x *= (th + (cenv - th) / (1f + 7f * comp)) / cenv
+                      x *= 1f + comp
+                  }
+                  if (robot > 0f) {
+                      ph += 2f * PI.toFloat() * 70f / SR
+                      if (ph > 6.2832f) ph -= 6.2832f
+                      x = x * (1f - robot) + x * sin(ph) * robot * 1.4f
+                  }
+                  if (echo > 0f) {
+                      val dl = eb[ei]
+                      eb[ei] = x + dl * 0.4f
+                      ei = (ei + 1) % eb.size
+                      x += dl * echo
+                  }
+                  if (reverb > 0f) {
+                      var r = 0f
+                      for (c in combs) r += c.p(x)
+                      r *= 0.25f
+                      for (a in aps) r = a.p(r)
+                      x += r * reverb * 1.5f
+                  }
+                  x *= master
+                  return if (mute) 0f else tanh(x)
+              }
+
+              private fun run() {
+                  while (running) {
+                      reinit = false
+                      val n = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(1920)
+                      var rec = AudioRecord(source, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, n * 2)
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                          rec.release()
+                          rec = AudioRecord(MediaRecorder.AudioSource.MIC, SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, n * 2)
+                      }
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) { running = false; return }
+                      inDev?.let { rec.setPreferredDevice(it) }
+                      val trk = AudioTrack.Builder()
+                          .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                          .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(SR).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                          .setBufferSizeInBytes(n * 2)
+                          .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                          .build()
+                      outDev?.let { trk.setPreferredDevice(it) }
+                      rec.startRecording()
+                      trk.play()
+                      val buf = ShortArray(480)
+                      while (running && !reinit) {
+                          val r = rec.read(buf, 0, buf.size)
+                          if (r <= 0) continue
+                          updateEq()
+                          for (i in 0 until r) {
+                              val raw = buf[i] / 32768f
+                              inLevel = max(inLevel * 0.9995f, abs(raw))
+                              val y = process(raw)
+                              outLevel = max(outLevel * 0.9995f, abs(y))
+                              buf[i] = (y * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                          }
+                          if (monitor) trk.write(buf, 0, r)
+                      }
+                      rec.stop(); rec.release(); trk.stop(); trk.release()
+                  }
+              }
+          }
+
+          class AudioService : Service() {
+              override fun onBind(i: Intent?): IBinder? = null
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("mix", "Voice engine", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "mix").setContentTitle("Voice Mixer is running").setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  Engine.start()
+                  return START_STICKY
+              }
+              override fun onDestroy() { Engine.stop(); super.onDestroy() }
+          }
+
+          class Knob(c: Context, val name: String, val lo: Float, val hi: Float, ini: Float, val cb: (Float) -> Unit) : View(c) {
+              var v = (ini - lo) / (hi - lo)
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var sy = 0f
+              private var sv = 0f
+              private val d = c.resources.displayMetrics.density
+              fun value() = lo + (hi - lo) * v
+              fun set(x: Float) { v = ((x - lo) / (hi - lo)).coerceIn(0f, 1f); cb(value()); invalidate() }
+              override fun onDraw(cv: Canvas) {
+                  val w = width.toFloat()
+                  val s = min(w, height * 0.72f) - 10 * d
+                  val r = RectF(w / 2 - s / 2, 6 * d, w / 2 + s / 2, 6 * d + s)
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 4 * d
+                  p.strokeCap = Paint.Cap.ROUND
+                  p.color = Color.parseColor("#3A3B40")
+                  cv.drawArc(r, 135f, 270f, false, p)
+                  p.color = Color.parseColor("#F2A900")
+                  cv.drawArc(r, 135f, 270f * v, false, p)
+                  p.style = Paint.Style.FILL
+                  p.textAlign = Paint.Align.CENTER
+                  p.textSize = 12 * d
+                  p.color = Color.WHITE
+                  cv.drawText("%.0f".format(value()), w / 2, r.centerY() + 4 * d, p)
+                  p.textSize = 11 * d
+                  p.color = Color.parseColor("#9A9BA0")
+                  cv.drawText(name, w / 2, height - 4 * d, p)
+              }
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  parent.requestDisallowInterceptTouchEvent(true)
+                  if (e.action == MotionEvent.ACTION_DOWN) { sy = e.y; sv = v }
+                  if (e.action == MotionEvent.ACTION_MOVE) {
+                      v = (sv + (sy - e.y) / (110f * d)).coerceIn(0f, 1f)
+                      cb(value()); invalidate()
+                  }
+                  return true
+              }
+          }
+
+          class Fader(c: Context, val lo: Float, val hi: Float, ini: Float, val unit: String, val cb: (Float) -> Unit) : View(c) {
+              var v = (ini - lo) / (hi - lo)
+              var meter = 0f
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val d = c.resources.displayMetrics.density
+              override fun onDraw(cv: Canvas) {
+                  val w = width.toFloat()
+                  val h = height - 20 * d
+                  p.style = Paint.Style.FILL
+                  p.color = Color.parseColor("#141416")
+                  cv.drawRect(w * 0.1f, 0f, w * 0.36f, h, p)
+                  p.color = if (meter > 0.85f) Color.parseColor("#FF5252") else Color.parseColor("#3DDC84")
+                  cv.drawRect(w * 0.1f, h * (1f - meter.coerceIn(0f, 1f)), w * 0.36f, h, p)
+                  p.color = Color.parseColor("#3A3B40")
+                  cv.drawRect(w * 0.66f - 2 * d, 0f, w * 0.66f + 2 * d, h, p)
+                  val y = h * (1f - v)
+                  p.color = Color.parseColor("#F2A900")
+                  cv.drawRoundRect(w * 0.48f, y - 10 * d, w * 0.84f, y + 10 * d, 4 * d, 4 * d, p)
+                  p.color = Color.parseColor("#D0D0D0")
+                  p.textAlign = Paint.Align.CENTER
+                  p.textSize = 11 * d
+                  cv.drawText("%.1f".format(lo + (hi - lo) * v) + unit, w / 2, height - 4 * d, p)
+              }
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  parent.requestDisallowInterceptTouchEvent(true)
+                  v = (1f - e.y / (height - 20 * d)).coerceIn(0f, 1f)
+                  cb(lo + (hi - lo) * v)
+                  invalidate()
+                  return true
+              }
+          }
+
+          class MainActivity : Activity() {
+              private val knobs = HashMap<String, Knob>()
+              private val h = Handler(Looper.getMainLooper())
+              private var on = false
+              private lateinit var inF: Fader
+              private lateinit var outF: Fader
+              private lateinit var settings: LinearLayout
+              private val clean = mapOf("Gate" to -60f, "Denoise" to 0f, "Comp" to 0f, "Bass" to 0f, "Mid" to 0f, "Treble" to 0f, "Pitch" to 0f, "Robot" to 0f, "Reverb" to 0f, "Echo" to 0f)
+              private val presets = linkedMapOf(
+                  "Clean" to mapOf<String, Float>(),
+                  "PC Mic" to mapOf("Denoise" to 40f, "Comp" to 35f, "Mid" to 3f, "Bass" to 2f, "Treble" to 2f),
+                  "Deep" to mapOf("Pitch" to -5f, "Bass" to 6f),
+                  "Chipmunk" to mapOf("Pitch" to 6f, "Treble" to 3f),
+                  "Robot" to mapOf("Robot" to 70f, "Pitch" to -2f),
+                  "Vocal Boost" to mapOf("Mid" to 8f, "Bass" to -4f, "Comp" to 40f),
+                  "Bass Boost" to mapOf("Bass" to 10f),
+                  "Radio" to mapOf("Mid" to 6f, "Bass" to -8f, "Treble" to -4f, "Comp" to 60f),
+                  "Hall" to mapOf("Reverb" to 60f, "Echo" to 20f)
+              )
+              private val tick = object : Runnable {
+                  override fun run() {
+                      inF.meter = db(Engine.inLevel); inF.invalidate()
+                      outF.meter = db(Engine.outLevel); outF.invalidate()
+                      h.postDelayed(this, 50)
+                  }
+              }
+
+              private fun db(l: Float) = ((20f * log10(l + 0.00001f) + 60f) / 60f).coerceIn(0f, 1f)
+              private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+
+              private fun act(t: String, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.isAllCaps = false
+                  b.setBackgroundColor(Color.parseColor("#3A3B40"))
+                  b.setTextColor(Color.WHITE)
+                  b.setOnClickListener { f() }
+                  return b
+              }
+
+              private fun tog(t: String, init: Boolean, f: (Boolean) -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.isAllCaps = false
+                  b.textSize = 11f
+                  var s = init
+                  val paint = {
+                      b.setBackgroundColor(Color.parseColor(if (s) "#F2A900" else "#3A3B40"))
+                      b.setTextColor(if (s) Color.BLACK else Color.WHITE)
+                  }
+                  paint()
+                  b.setOnClickListener { s = !s; paint(); f(s) }
+                  return b
+              }
+
+              private fun knob(name: String, lo: Float, hi: Float, init: Float, f: (Float) -> Unit): Knob {
+                  val k = Knob(this, name, lo, hi, init, f)
+                  k.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(86))
+                  knobs[name] = k
+                  f(init)
+                  return k
+              }
+
+              private fun fader(lo: Float, hi: Float, init: Float, unit: String, f: (Float) -> Unit): Fader {
+                  val x = Fader(this, lo, hi, init, unit, f)
+                  x.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(230))
+                  f(init)
+                  return x
+              }
+
+              private fun strip(title: String, vararg v: View): LinearLayout {
+                  val s = LinearLayout(this)
+                  s.orientation = LinearLayout.VERTICAL
+                  s.setBackgroundColor(Color.parseColor("#26272B"))
+                  s.setPadding(dp(4), dp(6), dp(4), dp(6))
+                  val t = TextView(this)
+                  t.text = title
+                  t.textSize = 13f
+                  t.gravity = Gravity.CENTER
+                  t.setTextColor(Color.parseColor("#F2A900"))
+                  s.addView(t)
+                  v.forEach { s.addView(it) }
+                  val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  lp.setMargins(dp(2), 0, dp(2), 0)
+                  s.layoutParams = lp
+                  return s
+              }
+
+              private fun spin(label: String, items: List<String>, f: (Int) -> Unit): LinearLayout {
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.parseColor("#9A9BA0"))
+                  val sp = Spinner(this)
+                  sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                  sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(a: AdapterView<*>?, v: View?, p: Int, id: Long) { f(p) }
+                      override fun onNothingSelected(a: AdapterView<*>?) {}
+                  }
+                  l.addView(t)
+                  l.addView(sp)
+                  return l
+              }
+
+              private fun nm(d: AudioDeviceInfo): String {
+                  val t = when (d.type) {
+                      AudioDeviceInfo.TYPE_BUILTIN_MIC -> "phone mic"
+                      AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "phone speaker"
+                      AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+                      AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired headset"
+                      AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB"
+                      AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
+                      else -> "other"
+                  }
+                  return d.productName.toString() + " (" + t + ")"
+              }
+
+              private fun buildSettings() {
+                  settings.removeAllViews()
+                  Engine.inDev = null
+                  Engine.outDev = null
+                  Engine.source = 1
+                  val am = getSystemService(AudioManager::class.java)
+                  val ins = am.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()
+                  val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+                  val src = intArrayOf(1, 9, 7)
+                  settings.addView(spin("Input mic (phone, headset, USB)", listOf("Automatic") + ins.map { nm(it) }) {
+                      val d = if (it == 0) null else ins[it - 1]
+                      if (d != Engine.inDev) { Engine.inDev = d; Engine.reinit = true }
+                  })
+                  settings.addView(spin("Monitor output (A1)", listOf("Automatic") + outs.map { nm(it) }) {
+                      val d = if (it == 0) null else outs[it - 1]
+                      if (d != Engine.outDev) { Engine.outDev = d; Engine.reinit = true }
+                  })
+                  settings.addView(spin("Mic mode", listOf("Standard", "Raw (like a PC mic)", "Voice call")) {
+                      if (src[it] != Engine.source) { Engine.source = src[it]; Engine.reinit = true }
+                  })
+              }
+
+              private fun applyPreset(name: String) {
+                  clean.forEach { (k, v) -> knobs[k]?.set(v) }
+                  presets[name]?.forEach { (k, v) -> knobs[k]?.set(v) }
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(10), dp(36), dp(10), dp(16))
+                  root.setBackgroundColor(Color.parseColor("#1B1B1D"))
+
+                  val head = LinearLayout(this)
+                  head.gravity = Gravity.CENTER_VERTICAL
+                  val title = TextView(this)
+                  title.text = "VOICE MIXER"
+                  title.textSize = 20f
+                  title.setTextColor(Color.parseColor("#F2A900"))
+                  title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  val power = Button(this)
+                  power.isAllCaps = false
+                  fun paintPower() {
+                      power.text = if (on) "STOP" else "START"
+                      power.setBackgroundColor(Color.parseColor(if (on) "#FF5252" else "#3DDC84"))
+                      power.setTextColor(Color.BLACK)
+                  }
+                  paintPower()
+                  power.setOnClickListener {
+                      if (on) {
+                          stopService(Intent(this, AudioService::class.java))
+                          on = false; paintPower()
+                      } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                          startForegroundService(Intent(this, AudioService::class.java))
+                          on = true; paintPower()
+                      } else {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                      }
+                  }
+                  settings = LinearLayout(this)
+                  settings.orientation = LinearLayout.VERTICAL
+                  settings.visibility = View.GONE
+                  val gear = act("\u2699 Settings") {
+                      if (settings.visibility == View.GONE) { buildSettings(); settings.visibility = View.VISIBLE }
+                      else settings.visibility = View.GONE
+                  }
+                  head.addView(title); head.addView(gear); head.addView(power)
+                  root.addView(head)
+                  root.addView(settings)
+
+                  inF = fader(-40f, 12f, 0f, " dB") { Engine.gain = 10f.pow(it / 20f) }
+                  outF = fader(0f, 150f, 100f, "%") { Engine.master = it / 100f }
+                  val mute = tog("MUTE", false) { Engine.mute = it }
+                  val hpf = tog("LOW CUT", true) { Engine.hpfOn = it }
+                  val mon = tog("A1 MONITOR", true) { Engine.monitor = it }
+
+                  val strips = LinearLayout(this)
+                  strips.setPadding(0, dp(8), 0, dp(8))
+                  strips.addView(strip("INPUT",
+                      knob("Gate", -80f, -20f, -60f) { Engine.gateDb = it },
+                      knob("Denoise", 0f, 100f, 0f) { Engine.denoise = it / 100f },
+                      knob("Comp", 0f, 100f, 0f) { Engine.comp = it / 100f },
+                      mute, hpf, inF))
+                  strips.addView(strip("TONE",
+                      knob("Bass", -12f, 12f, 0f) { Engine.bass = it },
+                      knob("Mid", -12f, 12f, 0f) { Engine.mid = it },
+                      knob("Treble", -12f, 12f, 0f) { Engine.treble = it },
+                      knob("Pitch", -12f, 12f, 0f) { Engine.semis = it }))
+                  strips.addView(strip("FX",
+                      knob("Robot", 0f, 100f, 0f) { Engine.robot = it / 100f },
+                      knob("Reverb", 0f, 100f, 0f) { Engine.reverb = it / 100f },
+                      knob("Echo", 0f, 100f, 0f) { Engine.echo = it / 100f }))
+                  strips.addView(strip("MASTER", mon, outF))
+                  root.addView(strips)
+
+                  val row = LinearLayout(this)
+                  presets.keys.forEach { n -> row.addView(act(n) { applyPreset(n) }) }
+                  val hs = HorizontalScrollView(this)
+                  hs.addView(row)
+                  root.addView(hs)
+
+                  val hint = TextView(this)
+                  hint.text = "Use headphones while A1 Monitor is on. Drag knobs up/down."
+                  hint.setTextColor(Color.parseColor("#9A9BA0"))
+                  root.addView(hint)
+
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+                  h.post(tick)
+              }
+
+              override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+                  Toast.makeText(this, "Now tap START again", Toast.LENGTH_SHORT).show()
+              }
+          }
+          EOF1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceMixer-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
